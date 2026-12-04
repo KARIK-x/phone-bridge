@@ -2,19 +2,20 @@
 
 ## Data flow
 
-Phone (WhatsApp) -> Meta Cloud API -> Cloudflare Tunnel -> Mac webhook server (bridge.py) -> security/auth -> message router -> task queue -> OpenCode (tmux) -> output monitor -> WhatsApp notifications.
+Phone (WhatsApp) -> Meta Cloud API -> Cloudflare Tunnel -> Mac webhook server (bridge.py) -> security/auth -> message router -> task queue -> OpenCode Server API (localhost) -> completion detector -> assistant reply + notifications back to WhatsApp.
+
+tmux is kept only for manual terminal access and `/tail`; it is no longer the transport for prompts or output.
 
 ## Components (bridge.py)
 
 - Config: env vars loaded from .env (stdlib, no python-dotenv).
-- State: JSON file (state.json) holding paired chat id, seen message IDs, task queue.
-- tmux layer: create/ensure session, send text/keys, interrupt, capture pane.
+- State: JSON file (state.json) holding the active OpenCode session, preferred model, serve password, seen message IDs and task queue.
 - Chat backends: Telegram (polling) and WhatsApp (webhook). Unified send_chat().
 - Security: sender allowlist, HMAC-SHA256 signature verification (constant-time), duplicate-message detection.
-- Task manager: state machine (idle/running/waiting_permission), queue with persistence, completion/failure detection via output patterns.
-- Output watcher: polls capture-pane, debounces, diffs, forwards new output, drives task transitions.
+- Command router: slash commands are handled locally (sessions, models, agents, queue, permissions) and never forwarded as prompts.
+- Task manager: state machine (idle/running/waiting_permission), persistent queue, completion/failure detection from session metadata.
 - HTTP server: /health, /webhook (GET verify + POST messages).
-- Watchdog: recreates tmux session every 10s if dead.
+- Watchdog: keeps the tmux session and the active OpenCode session available.
 
 ## Task states
 
@@ -22,17 +23,20 @@ RECEIVED (implicit) -> QUEUED -> RUNNING -> WAITING_FOR_APPROVAL -> COMPLETED/FA
 
 ## OpenCode integration
 
-Currently uses tmux interactive TUI:
-- Prompts sent via load-buffer/paste-buffer.
-- Permission prompts detected via regex patterns on captured pane; /approve sends Enter, /deny sends Ctrl-C.
-- Completion detected when output stabilizes (configurable debounce) without permission prompt or error pattern.
+Uses OpenCode's local `serve` HTTP API (`opencode_api.py`), bound to 127.0.0.1 with HTTP Basic auth:
 
-Alternative: OpenCode's `serve` mode exposes a local HTTP API (password-protected) with session/message endpoints. This could replace tmux scraping for structured events, but the interactive TUI is retained because it handles permission prompts and preserves the user's existing session. Migration to the serve API is a documented future enhancement.
+- Prompts: `POST /api/session/:id/prompt` with an explicit model (`{"id","providerID","variant"}`).
+- Completion: compared against a baseline captured at task start (`time.idle` advancement, or `outcome` change). Both baselines are module globals, so the watcher sees them.
+- Permissions: `GET /api/session/:id/permission`; replies via `/permission/:id/reply`.
+- Discovery: `/api/model`, `/api/agent`, `/api/project` need a `directory` query parameter.
+- Replies: `GET /api/session/:id/message` returns assistant messages. Its `content` array is populated for recently streamed messages but can come back empty for older ones, so `last_assistant_text()` falls back to a read-only query against `~/.local/share/opencode/opencode.db` (`session_part` rows with `type = 'text'`).
+
+The assistant's final answer is forwarded to the chat (`FORWARD_ANSWERS=true`); the metadata summary is only sent when no answer text is found.
 
 ## Persistence
 
-- state.json: paired chat id, seen message IDs (bounded 1000), task queue.
-- SQLite is recommended for a future upgrade (concurrent access, transactions) but JSON is sufficient for single-user use.
+- state.json: active session id, preferred model, seen message IDs (bounded 1000), task queue.
+- OpenCode stores its own history in SQLite (`~/.local/share/opencode/opencode.db`); the bridge only reads it as a fallback.
 
 ## Notifications
 
@@ -42,4 +46,4 @@ Configurable via NOTIFY_ON_* env vars. Sent via send_chat (chunked to 3500 chars
 
 - LaunchAgent (launchd) with KeepAlive + RunAtLoad.
 - caffeinate -s in plist to prevent sleep on AC power.
-- Cloudflare Tunnel for HTTPS (quick for testing, named for production).
+- Cloudflare Tunnel for HTTPS. Quick tunnels (`*.trycloudflare.com`) are ephemeral and get invalidated by Cloudflare; a named tunnel is required for a permanent Meta webhook URL.

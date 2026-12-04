@@ -17,8 +17,10 @@ def _load_state():
 
 
 def _save_state(s):
-    with open(STATE_FILE, "w") as f:
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
         json.dump(s, f, indent=2)
+    os.replace(tmp, STATE_FILE)
 
 
 def _password():
@@ -263,3 +265,93 @@ def format_model(m):
 
 def format_agent(a):
     return f"{a.get('id','?')} - {a.get('name','?')} ({a.get('mode','?')})"
+
+
+# ---------- assistant reply extraction ----------
+OPENCODE_DB = os.environ.get(
+    "OPENCODE_DB",
+    os.path.expanduser("~/.local/share/opencode/opencode.db"),
+)
+
+
+def list_messages(session_id, limit=10, order="desc"):
+    r = _get(f"/api/session/{session_id}/message", {"limit": str(limit), "order": order})
+    return r.get("data", r) if isinstance(r, dict) else (r or [])
+
+
+def message_text(msg):
+    """Join the text parts of an assistant message into plain text."""
+    if not isinstance(msg, dict):
+        return ""
+    out = []
+    for part in msg.get("content") or []:
+        if isinstance(part, dict) and part.get("type") == "text":
+            t = part.get("text")
+            if t:
+                out.append(t)
+    return "\n".join(out).strip()
+
+
+def _last_assistant_text_db(session_id, since_ms=None):
+    """Fallback: read the local OpenCode SQLite store (read-only).
+
+    The server API can return an empty `content` array for messages it has
+    evicted from memory; the parts are still persisted in SQLite.
+    """
+    import sqlite3
+    if not os.path.exists(OPENCODE_DB):
+        return ""
+    try:
+        con = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute(
+                "SELECT p.data FROM session_part p "
+                "JOIN session_message m ON m.id = p.message_id "
+                "WHERE p.session_id = ? AND p.type = 'text' AND m.type = 'assistant' "
+                "AND (? IS NULL OR m.time_created >= ?) "
+                "ORDER BY p.time_created DESC LIMIT 1",
+                (session_id, since_ms, since_ms),
+            ).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return ""
+        data = json.loads(row[0])
+        return (data.get("text") or "").strip()
+    except Exception as e:
+        log.debug("assistant text db fallback failed: %s", e)
+        return ""
+
+
+def session_done(session_id, since_ms):
+    """True when OpenCode has emitted an idle marker newer than since_ms."""
+    try:
+        msgs = list_messages(session_id, limit=3, order="desc")
+    except Exception:
+        return False
+    if not msgs:
+        return False
+    last = msgs[0]
+    if not isinstance(last, dict) or last.get("type") != "idle":
+        return False
+    created = (last.get("time") or {}).get("created") or 0
+    return created >= (since_ms or 0)
+
+
+def last_assistant_text(session_id, since_ms=None):
+    """Best available text of the most recent assistant reply."""
+    if not session_id:
+        return ""
+    try:
+        for m in list_messages(session_id, limit=10, order="desc"):
+            if not isinstance(m, dict) or m.get("type") != "assistant":
+                continue
+            created = (m.get("time") or {}).get("created") or 0
+            if since_ms and created and created < since_ms:
+                break
+            txt = message_text(m)
+            if txt:
+                return txt
+    except Exception as e:
+        log.debug("assistant text api failed: %s", e)
+    return _last_assistant_text_db(session_id, since_ms)

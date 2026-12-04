@@ -23,3 +23,19 @@ The webhook is reachable from the internet. Anyone could send a POST to /webhook
 - Outbound messages are free-form text; Meta's 24h window applies.
 - state.json is not encrypted at rest.
 - No audit log of executed commands.
+## Remote control safeguards (current)
+
+- Only messages from `ALLOWED_CHAT_ID` are processed; everything else is dropped.
+- Every webhook POST must carry a valid `X-Hub-Signature-256` HMAC.
+- Message IDs are de-duplicated to prevent replay.
+- `/file` refuses `.env`, `state.json`, private keys (`.pem`, `.key`, `.p12`) and
+  `credentials/`, `secrets/`, `.ssh/` paths, so chat cannot exfiltrate secrets.
+- Outbound text is chunked at 3500 chars; file uploads are capped at 20 MB.
+
+## AUTO_APPROVE
+
+`AUTO_APPROVE=true` makes the bridge answer OpenCode permission requests with
+`always`, giving the agent unattended read/write/shell access on this Mac.
+Anyone who controls the authorised WhatsApp account controls the machine.
+Enable it only on a trusted, single-user setup; set it to `false` to require
+`/approve` for every permission request.

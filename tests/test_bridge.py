@@ -340,6 +340,24 @@ class TestTaskState:
         assert bridge.task_state == "running"
         assert bridge.current_task_id == 1
 
+    def test_start_task_sets_global_baseline_outcome(self, monkeypatch):
+        # Regression: task_start_outcome must be a module global, otherwise the
+        # watcher sees None and declares completion immediately.
+        monkeypatch.setattr(bridge.oc, "ensure_serve", lambda d: True)
+        monkeypatch.setattr(bridge.oc, "get_active_session_id", lambda: "ses_test")
+        monkeypatch.setattr(bridge.oc, "get_session", lambda sid: {"id": sid, "outcome": "succeeded", "time": {"idle": 5000}})
+        monkeypatch.setattr(bridge.oc, "send_prompt", lambda sid, text, model=None, variant=None: {})
+        monkeypatch.setattr(bridge.oc, "get_preferred_model", lambda: {"id": "m", "providerID": "p", "variant": None})
+        monkeypatch.setattr(bridge, "notify", lambda cid, t: None)
+        bridge.ALLOWED_CHAT_ID = ""
+        bridge.task_state = "idle"
+        bridge.task_id_counter = 0
+        bridge.task_start_outcome = None
+        bridge.task_start_idle_ms = None
+        bridge.start_task("do it")
+        assert bridge.task_start_outcome == "succeeded"
+        assert bridge.task_start_idle_ms == 5000
+
     def test_mark_completed_idempotent(self, monkeypatch):
         monkeypatch.setattr(bridge, "capture", lambda n=None: "out")
         monkeypatch.setattr(bridge, "notify", lambda cid, t: None)
@@ -358,3 +376,132 @@ class TestTaskState:
         # second call no-op
         bridge.mark_completed()
         assert bridge.task_state == "idle"
+
+class TestAnswerForwarding:
+    def test_message_text_joins_text_parts(self):
+        import opencode_api as oc
+        msg = {"type": "assistant", "content": [
+            {"type": "reasoning", "text": "internal"},
+            {"type": "text", "text": "hello"},
+            {"type": "text", "text": "world"},
+        ]}
+        assert oc.message_text(msg) == "hello\nworld"
+
+    def test_message_text_empty(self):
+        import opencode_api as oc
+        assert oc.message_text({"type": "assistant", "content": []}) == ""
+        assert oc.message_text(None) == ""
+
+    def test_mark_completed_forwards_answer(self, monkeypatch):
+        sent = []
+        monkeypatch.setattr(bridge, "send_chat", lambda cid, t: sent.append(("chat", t)))
+        monkeypatch.setattr(bridge, "notify", lambda cid, t: sent.append(("notify", t)))
+        monkeypatch.setattr(bridge.oc, "last_assistant_text", lambda sid, since_ms=None: "PONG")
+        monkeypatch.setattr(bridge.oc, "get_active_session_id", lambda: "ses_test")
+        monkeypatch.setattr(bridge, "allowed_id", lambda: "15551234567")
+        monkeypatch.setattr(bridge, "FORWARD_ANSWERS", True)
+        bridge.task_state = "running"
+        bridge.completion_notified = False
+        bridge.current_task_id = 3
+        bridge.task_start_time = time.time() - 2
+        bridge.mark_completed()
+        assert sent == [("chat", "PONG")]
+        assert bridge.task_state == "idle"
+
+    def test_mark_completed_metadata_when_no_answer(self, monkeypatch):
+        sent = []
+        monkeypatch.setattr(bridge, "send_chat", lambda cid, t: sent.append(("chat", t)))
+        monkeypatch.setattr(bridge, "notify", lambda cid, t: sent.append(("notify", t)))
+        monkeypatch.setattr(bridge.oc, "last_assistant_text", lambda sid, since_ms=None: "")
+        monkeypatch.setattr(bridge.oc, "get_active_session_id", lambda: "ses_test")
+        monkeypatch.setattr(bridge.oc, "get_session", lambda sid: {"outcome": "succeeded", "cost": 0.0, "model": {"id": "m"}})
+        monkeypatch.setattr(bridge.oc, "get_current_model", lambda s: ("m", "p", None))
+        monkeypatch.setattr(bridge, "allowed_id", lambda: "15551234567")
+        monkeypatch.setattr(bridge, "FORWARD_ANSWERS", True)
+        bridge.task_state = "running"
+        bridge.completion_notified = False
+        bridge.current_task_id = 4
+        bridge.task_start_time = time.time() - 2
+        bridge.mark_completed()
+        assert len(sent) == 1 and "finished" in sent[0][1]
+
+
+class TestCompositeCommands:
+    def test_flags_parse(self):
+        c = bridge.parse_task_command("/do -s ses_abc -v low -m beam-free fix the login bug")
+        assert c == {"session": "ses_abc", "variant": "low", "model": "beam-free", "new_session": False, "prompt": "fix the login bug"}
+
+    def test_slash_run_alias(self):
+        c = bridge.parse_task_command("/run -v high summarise this repo")
+        assert c["variant"] == "high" and c["prompt"] == "summarise this repo"
+
+    def test_natural_session_mode(self):
+        c = bridge.parse_task_command("use session ses_x in mode low and refactor auth")
+        assert c["session"] == "ses_x" and c["variant"] == "low" and c["prompt"] == "refactor auth"
+
+    def test_natural_model_mode(self):
+        c = bridge.parse_task_command("use model deepseek-v4.1-flash mode high explain this")
+        assert c["model"] == "deepseek-v4.1-flash" and c["variant"] == "high"
+
+    def test_natural_mode_only(self):
+        c = bridge.parse_task_command("in mode low do the thing")
+        assert c["variant"] == "low" and c["prompt"] == "do the thing"
+
+    def test_plain_prompt_not_a_command(self):
+        assert bridge.parse_task_command("fix the bug in auth.py") is None
+
+    def test_new_session_and_task(self):
+        c = bridge.parse_task_command("open a new session and search english.txt")
+        assert c["new_session"] is True
+        assert c["prompt"] == "search english.txt"
+
+    def test_in_new_session(self):
+        c = bridge.parse_task_command("in a new session, refactor the parser")
+        assert c["new_session"] is True and c["prompt"] == "refactor the parser"
+
+    def test_do_new_flag(self):
+        c = bridge.parse_task_command("/do -n -v low find english.txt")
+        assert c["new_session"] is True and c["variant"] == "low" and c["prompt"] == "find english.txt"
+
+
+class TestCompletionMarker:
+    def test_done_requires_recent_idle(self, monkeypatch):
+        import opencode_api as oc
+        monkeypatch.setattr(oc, "list_messages", lambda sid, limit=3, order="desc": [{"type": "idle", "time": {"created": 2000}}])
+        assert oc.session_done("ses_x", 1500) is True
+        assert oc.session_done("ses_x", 2500) is False
+
+    def test_not_done_while_busy(self, monkeypatch):
+        import opencode_api as oc
+        monkeypatch.setattr(oc, "list_messages", lambda sid, limit=3, order="desc": [{"type": "assistant", "time": {"created": 2000}}])
+        assert oc.session_done("ses_x", 1000) is False
+
+    def test_not_done_without_messages(self, monkeypatch):
+        import opencode_api as oc
+        monkeypatch.setattr(oc, "list_messages", lambda sid, limit=3, order="desc": [])
+        assert oc.session_done("ses_x", 1000) is False
+
+
+class TestFileSending:
+    def test_sensitive_paths(self):
+        assert bridge.is_sensitive_path("/Users/x/proj/.env") is True
+        assert bridge.is_sensitive_path("/Users/x/proj/.env.local") is True
+        assert bridge.is_sensitive_path("/Users/x/.ssh/id_rsa") is True
+        assert bridge.is_sensitive_path("/Users/x/cert.pem") is True
+        assert bridge.is_sensitive_path("/Users/x/credentials/token.json") is True
+
+    def test_normal_paths(self):
+        assert bridge.is_sensitive_path("/Users/x/report.pdf") is False
+        assert bridge.is_sensitive_path("/tmp/notes.txt") is False
+
+    def test_refuses_sensitive_file(self, monkeypatch):
+        sent = []
+        monkeypatch.setattr(bridge, "send_chat", lambda cid, t: sent.append(t))
+        assert bridge.send_file("123", "/Users/ashim/phone-bridge/.env") is False
+        assert sent and "Refusing" in sent[0]
+
+    def test_missing_file(self, monkeypatch):
+        sent = []
+        monkeypatch.setattr(bridge, "send_chat", lambda cid, t: sent.append(t))
+        assert bridge.send_file("123", "/tmp/definitely-not-here-12345.txt") is False
+        assert sent and "not found" in sent[0].lower()

@@ -7,15 +7,19 @@ Send natural-language instructions, manage OpenCode sessions/models/agents, queu
 ## Features
 
 - **Natural language control** — any WhatsApp message becomes an OpenCode instruction
+- **Speak plainly** — "use session X in mode low and fix the bug", "send me ~/Desktop/report.pdf"
+- **Full access** — the agent can read, search, edit and run commands on the Mac; answers come back as messages
+- **Send files** — `/file <path>` or "send me <path>" delivers documents/images straight to WhatsApp
 - **Session management** — list, create, switch OpenCode sessions via `/sessions`, `/session`
-- **Model & agent selection** — discover and switch models (`/models`, `/model use`), agents (`/agents`, `/agent`), thinking levels (`/variants`, `/think`)
+- **Model & agent selection** — discover and switch models (`/models`, `/model use`), agents (`/agents`, `/agent`), thinking levels (`/variant` = ctrl+t, `/variants`, `/think`)
 - **Task queue** — queue follow-up instructions while busy; process sequentially
 - **Proactive notifications** — task start, completion, failure, permission requests, restart
-- **Permission handling** — `/approve` and `/deny` only act when a real permission prompt is detected
-- **Security** — sender allowlist, HMAC-SHA256 webhook verification, duplicate detection, no arbitrary shell execution
-- **Reliability** — persistent tmux session, watchdog, launchd auto-restart, structured logging, health checks
+- **Real answers** — the assistant's actual reply is sent back to WhatsApp when a task finishes
+- **Permission handling** — `/approve` and `/deny`, or `AUTO_APPROVE=true` for unattended runs
+- **Security** — sender allowlist, HMAC-SHA256 webhook verification, duplicate detection, credential-file guard on `/file`
+- **Reliability** — supervisor restarts the bridge, tunnel manager re-registers the webhook, caffeinate keeps the Mac awake, structured logging, health checks
 - **OpenCode Server API** — uses official `opencode serve` API for structured session/model/agent management
-- **WhatsApp Cloud API** — full webhook verification, signature validation, chunked message sending
+- **WhatsApp Cloud API** — webhook verification, signature validation, chunked text, media uploads
 
 ## Architecture
 
@@ -38,12 +42,16 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for details.
 |---|---|
 | `/status` | Session state, task, queue, last activity, model, agent |
 | `/tail N` | Last N lines of terminal output |
-| `/sessions` | List OpenCode sessions |
-| `/session current\|new\|<id>` | View/create/switch sessions |
+| `/sessions [N]` | List the most recent N OpenCode sessions |
+| `/session current\|new\|<id>` | View/create/switch sessions (id or title fragment) |
 | `/models [provider]` | List available models (grouped by provider) |
 | `/model current\|use <id>` | View or set active model |
+| `/variant [level]` | Cycle/list thinking variants — same as **ctrl+t** |
+| `/mode [level]` | Alias for `/variant` |
 | `/variants` | List reasoning levels for current model |
 | `/think <level>` | Set thinking level |
+| `/do [-s <session>] [-v <level>] [-m <model>] <task>` | Set context and run a task in one message |
+| `/file <path>` | Send a document/image from the Mac to WhatsApp |
 | `/agents` | List available agents |
 | `/agent <name>` | Set active agent |
 | `/project` | Current project + list projects |
@@ -55,7 +63,20 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for details.
 | `/stop` | Interrupt current run |
 | `/pair <token>` | One-time pairing |
 | `/help` | Command list |
-| *any text* | Sent to OpenCode as a prompt |
+| *any text* | Sent to OpenCode as a prompt; the answer is sent back |
+
+### Natural phrasing
+
+| You say | What happens |
+|---|---|
+| `use session ses_x in mode low and refactor auth` | Switches session, sets variant, runs the task |
+| `open a new session and count the .py files` | Creates a session, then runs the task |
+| `change model to deepseek-v4.1-flash` | Switches model |
+| `set mode to high` | Cycles/sets the variant |
+| `show me my last 4 sessions` | Lists recent sessions |
+| `what's my status` | Same as `/status` |
+| `send me ~/Desktop/report.pdf` | Sends the file |
+| `read ~/notes.txt and summarise it` | Agent reads the file and replies |
 
 ## Requirements
 
@@ -96,7 +117,8 @@ All configuration via `.env` (see `.env.example`). Key variables:
 - Only the configured `ALLOWED_CHAT_ID` can control the system
 - Webhook signatures verified via HMAC-SHA256 (constant-time comparison)
 - Duplicate messages detected and dropped
-- No arbitrary shell execution from chat
+- `/file` refuses `.env`, `state.json`, key material and credential directories
+- `AUTO_APPROVE=true` gives the agent unattended tool access — enable only on a trusted account
 - Secrets never logged or sent to WhatsApp
 - See [SECURITY.md](SECURITY.md)
 
@@ -107,9 +129,22 @@ cd ~/phone-bridge
 python3 -m pytest tests/ -q
 ```
 
-33 tests covering: webhook auth, duplicate prevention, task queue, completion detection, permission handling, notification failures, restart recovery.
+54 tests covering: webhook auth, duplicate prevention, task queue, completion markers, permission handling, composite command parsing, file-send guards, notification failures, restart recovery.
 
 ## 24/7 Deployment
+
+Simple, no launchd required:
+
+```bash
+nohup bash scripts/supervise.sh > /dev/null 2>&1 &   # restarts bridge.py if it exits
+nohup bash scripts/tunnel.sh    > /dev/null 2>&1 &   # restarts cloudflared + re-syncs Meta webhook
+nohup caffeinate -s -i          > /dev/null 2>&1 &   # keep the Mac awake
+```
+
+The tunnel script updates the WhatsApp callback URL automatically whenever the
+quick-tunnel hostname changes, so no manual Meta edits are needed.
+
+Optional system-level install:
 
 - LaunchAgent plist: `launchd/com.ashim.ai-bridge.plist` (KeepAlive + RunAtLoad + caffeinate)
 - Tunnel: `launchd/com.ashim.ai-bridge-tunnel.plist`

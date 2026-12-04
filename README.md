@@ -133,21 +133,42 @@ python3 -m pytest tests/ -q
 
 ## 24/7 Deployment
 
-Simple, no launchd required:
+### Managed by launchd (installed)
 
 ```bash
-nohup bash scripts/supervise.sh > /dev/null 2>&1 &   # restarts bridge.py if it exits
-nohup bash scripts/tunnel.sh    > /dev/null 2>&1 &   # restarts cloudflared + re-syncs Meta webhook
-nohup caffeinate -s -i          > /dev/null 2>&1 &   # keep the Mac awake
+bash scripts/install-launchd.sh     # install + start all three agents
+bash scripts/uninstall-launchd.sh   # stop and remove them
+```
+
+| Agent | Purpose |
+|---|---|
+| `com.ashim.ai-bridge` | Runs `scripts/supervise.sh` → restarts `bridge.py` on exit |
+| `com.ashim.ai-bridge-tunnel` | Runs `scripts/tunnel.sh` → restarts cloudflared and re-syncs the Meta webhook |
+| `com.ashim.ai-bridge-caffeinate` | `caffeinate -s -i` → prevents idle sleep on AC power |
+
+All three use `RunAtLoad` + `KeepAlive`, so they come back after a crash or logout/login.
+Logs rotate automatically at 5 MB (`bridge.log`, `bridge.out`).
+
+### Without launchd
+
+```bash
+nohup bash scripts/supervise.sh > /dev/null 2>&1 &
+nohup bash scripts/tunnel.sh    > /dev/null 2>&1 &
+nohup caffeinate -s -i          > /dev/null 2>&1 &
 ```
 
 The tunnel script updates the WhatsApp callback URL automatically whenever the
 quick-tunnel hostname changes, so no manual Meta edits are needed.
 
-Optional system-level install:
+### Known limits
 
-- LaunchAgent plist: `launchd/com.ashim.ai-bridge.plist` (KeepAlive + RunAtLoad + caffeinate)
-- Tunnel: `launchd/com.ashim.ai-bridge-tunnel.plist`
+- A reboot requires you to log in before LaunchAgents start (normal macOS behaviour).
+- A closed MacBook lid still sleeps; `caffeinate -s` needs AC power and an open lid.
+- Proactive notifications require the 24-hour WhatsApp window; they fail silently if you
+  have not messaged the bot in the last 24 hours (replies to your messages always work).
+
+### Alternative: named tunnel
+
 - Named tunnel config: `cloudflared/config.example.yml`
 - Health check: `bash scripts/health-check.sh`
 - Diagnostics: `bash scripts/diagnose.sh`

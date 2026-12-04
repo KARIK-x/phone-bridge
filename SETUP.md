@@ -112,3 +112,34 @@ Temporary tokens expire in 24h. For 24/7, create a System User token:
 - launchd keeps the bridge alive (KeepAlive).
 - Bridge recreates the tmux session if it dies (10s watchdog).
 - OpenCode runs in a restart loop inside tmux.
+
+## Auto-start and self-healing (installed)
+
+Three LaunchAgents keep the system alive:
+
+```bash
+bash scripts/install-launchd.sh
+```
+
+- `com.ashim.ai-bridge` → `scripts/supervise.sh` (restarts bridge.py)
+- `com.ashim.ai-bridge-tunnel` → `scripts/tunnel.sh` (restarts cloudflared, re-syncs webhook)
+- `com.ashim.ai-bridge-caffeinate` → `caffeinate -s -i`
+
+Check status:
+
+```bash
+launchctl list | grep com.ashim
+curl -s localhost:3000/health
+```
+
+Remove:
+
+```bash
+bash scripts/uninstall-launchd.sh
+```
+
+### Webhook auto-sync
+
+`scripts/sync-webhook.py <url>` sets the phone-number-level callback URL through the
+Graph API. `scripts/tunnel.sh` calls it whenever a new quick-tunnel hostname appears,
+so the Meta webhook never has to be edited by hand.

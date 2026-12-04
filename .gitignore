@@ -35,3 +35,8 @@ private/
 tunnel.log
 bridge.out
 bridge.err
+
+supervisor.out
+tunnel.out
+*.out.1
+*.log.1
